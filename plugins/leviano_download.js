@@ -221,6 +221,26 @@ async function grab(link, expect = 'audio') {
     throw last
 }
 
+// xenosirapis.zone.id (set XENO_API to override)
+const XENO_API = process.env.XENO_API || 'https://xenosirapis.zone.id/api/ytmp3dl?url='
+
+async function xenoLink(videoUrl) {
+    const { data } = await axios.get(XENO_API + encodeURIComponent(videoUrl), {
+        timeout: 25000, headers: { 'User-Agent': 'Mozilla/5.0' }
+    })
+    if (data?.status === false || data?.success === false) throw new Error('API_FAIL')
+    const link = findLink(data)
+    if (!link) {
+        console.log('[XENO] no link in response:', JSON.stringify(data).slice(0, 500))
+        throw new Error('API_FAIL')
+    }
+    return link
+}
+
+async function downloadViaXeno(videoUrl) {
+    return grab(await withTimeout(xenoLink(videoUrl), 30000, 'XENO'))
+}
+
 async function downloadViaJerry(videoUrl) {
     return grab(await withTimeout(jerryLink(videoUrl, 'audio', undefined, 25000), 30000, 'JERRY'))
 }
@@ -269,6 +289,7 @@ async function firstThatWorks(label, steps) {
 
 // returns { buffer, mime }
 const downloadMp3 = (videoUrl) => firstThatWorks('YT-AUDIO', [
+    function xenoApi() { return downloadViaXeno(videoUrl) },
     function savetubeApi() { return downloadViaSavetube(videoUrl) },
     function jerryApi() { return downloadViaJerry(videoUrl) },
     function extraApis() { return downloadViaExtra(videoUrl) },
@@ -314,7 +335,7 @@ async (conn, mek, m, { from, q, prefix, sender, reply }) => {
             if (['FILE_TOO_LARGE', 'BLOCKED_URL', 'BAD_URL'].includes(err.message)) throw err
             // last resort: let WhatsApp fetch the public URL itself
             console.log('[PLAY] buffer path failed, trying direct url:', err.message)
-            const link = await jerryLink(v.url, 'audio', undefined, 30000)
+            const link = await xenoLink(v.url).catch(() => jerryLink(v.url, 'audio', undefined, 30000))
             audioMsg = { audio: { url: link }, mimetype: 'audio/mpeg', fileName: `${v.title}.mp3` }
         }
 
