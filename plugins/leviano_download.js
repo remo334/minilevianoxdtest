@@ -17,7 +17,6 @@ const lastUse = new Map()
 
 const waitReact = (conn, from, mek) => conn.sendMessage(from, { react: { text: '⏳', key: mek.key } }).catch(() => {})
 
-
 const customCaption = async (getSettings) => { try { return String((await getSettings()).caption || '').trim() } catch (e) { return '' } }
 
 const waitTurn = async (id, conn, from, mek) => {
@@ -60,13 +59,15 @@ async function assertPublic(u) {
     return url
 }
 
-async function fetchSafe(u, hops = 4) {
+// extraHeaders lets callers add Referer etc. (some file hosts reject bare requests)
+async function fetchSafe(u, hops = 4, extraHeaders = {}) {
     let current = u
     for (let i = 0; i <= hops; i++) {
         await assertPublic(current)
         const res = await axios.get(current, {
             responseType: 'stream', maxRedirects: 0, timeout: 20000,
-            validateStatus: s => s < 400, headers: { 'User-Agent': 'Mozilla/5.0' }
+            validateStatus: s => s < 400,
+            headers: { 'User-Agent': 'Mozilla/5.0', ...extraHeaders }
         })
         if (res.status >= 300 && res.headers.location) {
             res.data.destroy()
@@ -118,14 +119,19 @@ const YT_ID_RE = /(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:[^\s&]*&)*v=|shorts\
 async function resolveVideo(q) {
     let video
     const id = (String(q).match(YT_ID_RE) || [])[1]
-    if (id) video = await yts({ videoId: id })
-    else video = (await yts(q)).videos[0]
+    if (id) {
+        // if the direct id lookup fails, fall back to a normal search
+        try { video = await yts({ videoId: id }) }
+        catch (e) { video = (await yts(q)).videos[0] }
+    } else {
+        video = (await yts(q)).videos[0]
+    }
     if (!video) throw new Error('NO_RESULT')
     if (video.seconds > MAX_MINUTES * 60) throw new Error('TOO_LONG')
     return video
 }
 
-const card = (v) => `𝑳𝜺𝝂𝜾⃮⃯⃔𝜶𝜼𝝄♪🤍\n\n *${v.title}*\n\n࿇ ${v.author?.name || 'Unknown'}\n࿇ ${v.timestamp}\n࿇ ${Number(v.views || 0).toLocaleString()}\n࿇ ${v.url}`
+const card = (v) => `𝑳𝜺𝝂𝜾⃮⃯⃔𝜶𝜼𝝄♪🤍\n\n *${v.title}*\n\n࿇ ${v.author?.name || 'Unknown'}\n࿇ ${v.timestamp}\n࿇ ${Number(v.views || 0).toLocaleString()}\n࿇ ${v.url}`
 
 const toSeconds = (d) => String(d || '').split(':').reduce((a, b) => a * 60 + (Number(b) || 0), 0)
 
@@ -184,22 +190,65 @@ async function searchSong(q) {
     }
 }
 
-async function downloadViaJerry(videoUrl) {
-    const { res } = await fetchSafe(await jerryLink(videoUrl, 'audio'))
-    const type = String(res.headers['content-type'] || '')
-    if (/text\/|html|json/i.test(type)) { res.data.destroy(); throw new Error('API_FAIL') }
-    if (Number(res.headers['content-length']) > MAX_BYTES) { res.data.destroy(); throw new Error('FILE_TOO_LARGE') }
-    return toBuffer(res.data)
+// run a step with a hard timeout so one dead API can't stall the whole chain
+const withTimeout = (p, ms, name) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`${name}_TIMEOUT`)), ms))
+])
+
+// fetch a media link safely (with Referer + retries) and return { buffer, mime }
+async function grab(link, expect = 'audio') {
+    let last
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+            const host = new URL(link).origin
+            const { res } = await fetchSafe(link, 4, { Referer: host + '/', Accept: '*/*' })
+            const type = String(res.headers['content-type'] || '').split(';')[0].trim().toLowerCase()
+            console.log(`[GRAB] try ${attempt} status=${res.status} type=${type} len=${res.headers['content-length']}`)
+            if (/^text\/|html|json/.test(type)) { res.data.destroy(); throw new Error('API_FAIL') }
+            if (expect === 'video' && /^audio\//.test(type)) { res.data.destroy(); throw new Error('API_FAIL') }
+            if (Number(res.headers['content-length']) > MAX_BYTES) { res.data.destroy(); throw new Error('FILE_TOO_LARGE') }
+            const buffer = await toBuffer(res.data)
+            if (buffer.length < 10 * 1024) throw new Error('API_FAIL') // error page / empty file
+            return { buffer, mime: type }
+        } catch (e) {
+            if (e.message === 'FILE_TOO_LARGE' || e.message === 'BLOCKED_URL' || e.message === 'BAD_URL') throw e
+            last = e
+            console.log(`[GRAB] try ${attempt} failed:`, e.message, e.response?.status || '')
+            if (attempt < 3) await new Promise(r => setTimeout(r, 2500)) // file may still be converting
+        }
+    }
+    throw last
 }
 
-async function downloadViaSavetube(videoUrl, expect) {
-    const result = await savetubeDownload(videoUrl, expect === 'audio' ? 'mp3' : '720')
+async function downloadViaJerry(videoUrl) {
+    return grab(await withTimeout(jerryLink(videoUrl, 'audio', undefined, 25000), 30000, 'JERRY'))
+}
+
+// extra fallback APIs: set YT_MP3_APIS="https://a/api?url=,https://b/api?url="
+// (public APIs die often, so keep this list in env, not code)
+const EXTRA_APIS = (process.env.YT_MP3_APIS || '').split(',').map(s => s.trim()).filter(Boolean)
+async function downloadViaExtra(videoUrl) {
+    let last
+    for (const base of EXTRA_APIS) {
+        try {
+            const { data } = await axios.get(base + encodeURIComponent(videoUrl), { timeout: 25000, headers: { 'User-Agent': 'Mozilla/5.0' } })
+            const link = findLink(data)
+            if (link) return await grab(link)
+        } catch (e) { last = e; console.log('[EXTRA API] failed:', base, e?.message) }
+    }
+    throw last || new Error('API_FAIL')
+}
+
+async function downloadViaSavetube(videoUrl) {
+    const result = await withTimeout(savetubeDownload(videoUrl, 'mp3'), 40000, 'SAVETUBE')
     if (!result?.url) throw new Error('API_FAIL')
-    const { res } = await fetchSafe(result.url)
-    const type = String(res.headers['content-type'] || '')
-    if (/text\/|html|json/i.test(type) || (expect === 'video' && /^audio\//i.test(type))) { res.data.destroy(); throw new Error('API_FAIL') }
-    if (Number(res.headers['content-length']) > MAX_BYTES) { res.data.destroy(); throw new Error('FILE_TOO_LARGE') }
-    return toBuffer(res.data)
+    return grab(result.url)
+}
+
+async function downloadViaYtdlp(videoUrl) {
+    const r = await withTimeout(ytdlpDownload(videoUrl, { kind: 'audio', maxBytes: MAX_BYTES }), 120000, 'YTDLP')
+    return { buffer: r.buffer, mime: r.mime || 'audio/mpeg' }
 }
 
 async function firstThatWorks(label, steps) {
@@ -218,10 +267,12 @@ async function firstThatWorks(label, steps) {
     throw last
 }
 
+// returns { buffer, mime }
 const downloadMp3 = (videoUrl) => firstThatWorks('YT-AUDIO', [
+    function savetubeApi() { return downloadViaSavetube(videoUrl) },
     function jerryApi() { return downloadViaJerry(videoUrl) },
-    function savetubeApi() { return downloadViaSavetube(videoUrl, 'audio') },
-    async function ytDlp() { return (await ytdlpDownload(videoUrl, { kind: 'audio', maxBytes: MAX_BYTES })).buffer }
+    function extraApis() { return downloadViaExtra(videoUrl) },
+    function ytDlp() { return downloadViaYtdlp(videoUrl) }
 ])
 
 cmd({
@@ -242,12 +293,38 @@ async (conn, mek, m, { from, q, prefix, sender, reply }) => {
         if (toSeconds(v.duration) > MAX_MINUTES * 60) throw new Error('TOO_LONG')
 
         const caption = `*࿇${v.title}*\n\n࿇${v.channel || 'Unknown'}\n࿇ ${v.duration || '-'}\n࿇ ${v.views || '-'}\n࿇ ${v.url}\n\nDownloading audio…`
-        if (v.thumbnail) await conn.sendMessage(from, { image: { url: v.thumbnail }, caption }, { quoted: mek })
-        else await reply(caption)
+        // a bad thumbnail must never block the download
+        try {
+            if (v.thumbnail) await conn.sendMessage(from, { image: { url: v.thumbnail }, caption }, { quoted: mek })
+            else await reply(caption)
+        } catch (e) {
+            console.log('[PLAY] thumbnail failed:', e.message)
+            await reply(caption).catch(() => {})
+        }
 
-        const audio = await downloadMp3(v.url)
-        await conn.sendMessage(from, { audio, mimetype: 'audio/mpeg', fileName: `${v.title}.mp3` }, { quoted: mek })
-    } catch (e) { console.log(e); reply(friendly(e)) }
+        let audioMsg
+        try {
+            const { buffer, mime } = await downloadMp3(v.url)
+            audioMsg = {
+                audio: buffer,
+                mimetype: /mp4|m4a|aac/.test(mime) ? 'audio/mp4' : 'audio/mpeg',
+                fileName: `${v.title}.mp3`
+            }
+        } catch (err) {
+            if (['FILE_TOO_LARGE', 'BLOCKED_URL', 'BAD_URL'].includes(err.message)) throw err
+            // last resort: let WhatsApp fetch the public URL itself
+            console.log('[PLAY] buffer path failed, trying direct url:', err.message)
+            const link = await jerryLink(v.url, 'audio', undefined, 30000)
+            audioMsg = { audio: { url: link }, mimetype: 'audio/mpeg', fileName: `${v.title}.mp3` }
+        }
+
+        await conn.sendMessage(from, audioMsg, { quoted: mek })
+        await conn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {})
+    } catch (e) {
+        console.log('[PLAY] error:', e)
+        conn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {})
+        reply(friendly(e))
+    }
 })
 
 // ---- yts uses @itsliaaa/starcore (only this command). Starcore re-exports its Baileys
@@ -374,7 +451,7 @@ async (conn, mek, m, { from, q, prefix, quoted, sender, getSettings, reply }) =>
         const items = Array.isArray(data?.data) ? data.data.filter(i => i?.url) : []
         if (!data?.status || !items.length) throw new Error('NO_RESULT')
 
-        const caption = CUSTOM || '𝑳𝜺𝝂𝜾⃮⃯⃔𝜶𝜼𝝄♪🤍'
+        const caption = CUSTOM || '𝑳𝜺𝝂𝜾⃮⃯⃔𝜶𝜼𝝄♪🤍'
         let sent = 0, lastErr = null
         for (const item of items.slice(0, IG_MAX_ITEMS)) {
             try {
@@ -443,11 +520,11 @@ async (conn, mek, m, { from, q, prefix, quoted, sender, getSettings, reply }) =>
             let file
             try { file = await ytdlpDownload(match[0], { kind: 'video', maxBytes: MAX_BYTES }) }
             catch (err) { if (err.message === 'FILE_TOO_LARGE') throw err; console.log('[TWITTER] yt-dlp failed:', err.message); throw new Error('NO_MEDIA') }
-            return await conn.sendMessage(from, { video: file.buffer, mimetype: 'video/mp4', caption: CUSTOM || '𝑳𝜺𝝂𝜾⃮⃯⃔𝜶𝜼𝝄♪🤍' }, { quoted: mek })
+            return await conn.sendMessage(from, { video: file.buffer, mimetype: 'video/mp4', caption: CUSTOM || '𝑳𝜺𝝂𝜾⃮⃯⃔𝜶𝜼𝝄♪🤍' }, { quoted: mek })
         }
 
         const text = found.text.replace(/https?:\/\/t\.co\/\S+/g, '').trim().slice(0, 300)
-        const caption = CUSTOM || `${found.author ? `*${found.author}*\n` : ''}${text}`.trim() || '𝑳𝜺𝝂𝜾⃮⃯⃔𝜶𝜼𝝄♪ 🤍'
+        const caption = CUSTOM || `${found.author ? `*${found.author}*\n` : ''}${text}`.trim() || '𝑳𝜺𝝂𝜾⃮⃯⃔𝜶𝜼𝝄♪ 🤍'
         let sent = 0, lastErr = null
         for (const item of found.items.slice(0, TW_MAX_ITEMS)) {
             try {
@@ -488,7 +565,7 @@ async (conn, mek, m, { from, q, prefix, quoted, sender, getSettings, reply }) =>
         await waitReact(conn, from, mek)
 
         const { buffer } = await ytdlpDownload(match[0], { kind: 'video', maxBytes: MAX_BYTES })
-        await conn.sendMessage(from, { video: buffer, mimetype: 'video/mp4', caption: CUSTOM || '𝑳𝜺𝝂𝜾⃮⃯⃔𝜶𝜼𝝄♪🤍' }, { quoted: mek })
+        await conn.sendMessage(from, { video: buffer, mimetype: 'video/mp4', caption: CUSTOM || '𝑳𝜺𝝂𝜾⃮⃯⃔𝜶𝜼𝝄♪🤍' }, { quoted: mek })
     } catch (e) { console.log(e); reply(friendly(e)) }
 })
 
@@ -522,9 +599,6 @@ async (conn, mek, m, { from, q, prefix, sender, reply }) => {
     } catch (e) { console.log(e); reply(friendly(e)) }
 })
 
-module.exports = { searchSong, downloadMp3, toSeconds, YT_RE, MAX_MINUTES, fetchSafe, toBuffer, friendly, MAX_BYTES }
-
-
 const YT_UA = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' };
 
 function extractYouTubeId(input) {
@@ -545,3 +619,7 @@ function extractYouTubeId(input) {
 }
 
 const isHttp = (u) => typeof u === 'string' && /^https?:\/\//i.test(u);
+
+// NOTE: downloadMp3 now resolves to { buffer, mime } (not a raw Buffer).
+// Any other plugin that imports it must use `.buffer`.
+module.exports = { searchSong, downloadMp3, toSeconds, YT_RE, MAX_MINUTES, fetchSafe, toBuffer, friendly, MAX_BYTES }
