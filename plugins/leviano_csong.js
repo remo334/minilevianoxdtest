@@ -12,6 +12,7 @@ const { cmd } = require('../command')
 
 const SEARCH_API = 'https://xenoytserch.vercel.app/api/ytsearch?q='
 const DOWNLOAD_API = 'https://xenoytdl-2.vercel.app/api/youtube?url='
+const XENOSIR_API = process.env.XENO_API || 'https://xenosirapis.zone.id/api/ytmp3dl?url='
 const FFMPEG_TIMEOUT = 120000
 
 const CONTACT_NAME = 'LEVIANO XER'
@@ -196,10 +197,11 @@ async function buildWaveform(style, audioFile) {
 
 const toSeconds = (d) => String(d || '').split(':').reduce((a, b) => a * 60 + (Number(b) || 0), 0)
 
-const YT_RE = /(youtu\.be|youtube\.com)/i
+// never treat a YouTube page or a YouTube thumbnail as the media file
+const YT_RE = /(youtu\.be|youtube\.com|ytimg\.com)/i
 
 function findDownloadUrl(obj) {
-    const preferred = ['download', 'downloadUrl', 'download_url', 'dl', 'link', 'audio', 'mp3', 'url', 'src']
+    const preferred = ['downloadUrl', 'download', 'download_url', 'dl', 'link', 'audio', 'mp3', 'url', 'src']
     const seen = new Set()
     const walk = (o, depth = 0) => {
         if (o == null || depth > 5) return null
@@ -207,7 +209,10 @@ function findDownloadUrl(obj) {
         if (typeof o !== 'object' || seen.has(o)) return null
         seen.add(o)
         for (const k of preferred) if (k in o) { const r = walk(o[k], depth + 1); if (r) return r }
-        for (const k of Object.keys(o)) { const r = walk(o[k], depth + 1); if (r) return r }
+        for (const k of Object.keys(o)) {
+            if (/thumb|image|avatar|creator|author|channel|owner|developer/i.test(k)) continue
+            const r = walk(o[k], depth + 1); if (r) return r
+        }
         return null
     }
     return walk(obj)
@@ -235,51 +240,110 @@ function runFfmpeg(args) {
     })
 }
 
+const sleep = (ms) => new Promise(r => setTimeout(r, ms))
+
+// hard timeout so one dead API can't stall the whole chain
+const withTimeout = (p, ms, name) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`${name}_TIMEOUT`)), ms))
+])
+
 async function searchSong(query) {
-    const { data } = await axios.get(SEARCH_API + encodeURIComponent(query), { timeout: 30000 })
-    const first = data?.results?.[0]
-    if (!first || !first.url) throw new Error('NO_RESULT')
-    return first
+    try {
+        const { data } = await axios.get(SEARCH_API + encodeURIComponent(query), { timeout: 15000 })
+        const first = data?.results?.[0]
+        if (first?.url) return first
+    } catch (e) { console.log('[CSONG] search api failed:', e.message) }
+
+    // fallback: yt-search
+    const yts = require('yt-search')
+    const v = (await yts(query)).videos[0]
+    if (!v) throw new Error('NO_RESULT')
+    return { url: v.url, title: v.title, duration: v.timestamp, thumbnail: v.thumbnail }
 }
 
-async function fetchBuffer(url, maxBytes = MAX_MEDIA_BYTES) {
-    const res = await axios.get(url, {
-        responseType: 'stream',
-        timeout: 120000,
-        maxRedirects: 5,
-        headers: { 'User-Agent': 'Mozilla/5.0' }
-    })
-    const type = String(res.headers['content-type'] || '')
-    if (/text\/|html|json/i.test(type)) { res.data.destroy(); throw new Error('API_FAIL') }
-    if (Number(res.headers['content-length']) > maxBytes) { res.data.destroy(); throw new Error('FILE_TOO_LARGE') }
-    const chunks = []
-    let size = 0
-    for await (const c of res.data) {
-        size += c.length
-        if (size > maxBytes) { res.data.destroy(); throw new Error('FILE_TOO_LARGE') }
-        chunks.push(c)
+// options: retries (file host may still be converting), minBytes (reject empty / error pages)
+async function fetchBuffer(url, maxBytes = MAX_MEDIA_BYTES, { retries = 1, minBytes = 0 } = {}) {
+    let last
+    for (let attempt = 1; attempt <= retries; attempt++) {
+        try {
+            const res = await axios.get(url, {
+                responseType: 'stream',
+                timeout: 120000,
+                maxRedirects: 5,
+                headers: { 'User-Agent': 'Mozilla/5.0', Referer: new URL(url).origin + '/', Accept: '*/*' }
+            })
+            const type = String(res.headers['content-type'] || '')
+            console.log(`[CSONG] fetch try ${attempt} status=${res.status} type=${type} len=${res.headers['content-length']}`)
+            if (/text\/|html|json/i.test(type)) { res.data.destroy(); throw new Error('API_FAIL') }
+            if (Number(res.headers['content-length']) > maxBytes) { res.data.destroy(); throw new Error('FILE_TOO_LARGE') }
+            const chunks = []
+            let size = 0
+            for await (const c of res.data) {
+                size += c.length
+                if (size > maxBytes) { res.data.destroy(); throw new Error('FILE_TOO_LARGE') }
+                chunks.push(c)
+            }
+            const buf = Buffer.concat(chunks)
+            if (buf.length < minBytes) throw new Error('API_FAIL')
+            return buf
+        } catch (e) {
+            if (e?.message === 'FILE_TOO_LARGE') throw e
+            last = e
+            console.log(`[CSONG] fetch try ${attempt} failed:`, e.message, e.response?.status || '')
+            if (attempt < retries) await sleep(2500)
+        }
     }
-    return Buffer.concat(chunks)
+    throw last
 }
 
-async function downloadViaApi(videoUrl) {
-    const { data } = await axios.get(DOWNLOAD_API + encodeURIComponent(videoUrl) + '&format=mp3', { timeout: 90000 })
+const AUDIO_FETCH = { retries: 3, minBytes: 10 * 1024 }
+
+// call an API that returns JSON containing a media link, then download that link
+async function viaApi(base, videoUrl) {
+    const { data } = await axios.get(base + encodeURIComponent(videoUrl), {
+        timeout: 30000, headers: { 'User-Agent': 'Mozilla/5.0' }
+    })
     if (data?.status === false || data?.success === false) throw new Error('API_FAIL')
     const link = findDownloadUrl(data)
-    if (!link) throw new Error('API_FAIL')
-    return fetchBuffer(link)
+    if (!link) {
+        console.log('[CSONG] no link in response:', JSON.stringify(data).slice(0, 300))
+        throw new Error('API_FAIL')
+    }
+    return fetchBuffer(link, MAX_MEDIA_BYTES, AUDIO_FETCH)
 }
 
 async function downloadSong(videoUrl) {
-    try {
-        return await downloadViaApi(videoUrl)
-    } catch (e) {
-        if (e?.message === 'FILE_TOO_LARGE') throw e
-        console.log('[CSONG] api download failed:', e?.message || e)
+    const steps = [
+        ['xenosir api', () => viaApi(XENOSIR_API, videoUrl)],
+        ['xeno api', () => viaApi(DOWNLOAD_API.replace(/\?url=$/, '?format=mp3&url='), videoUrl)],
+        ['savetube', async () => {
+            const { savetubeDownload } = require('../lib/savetube')
+            const r = await withTimeout(savetubeDownload(videoUrl, 'mp3'), 40000, 'SAVETUBE')
+            if (!r?.url) throw new Error('API_FAIL')
+            return fetchBuffer(r.url, MAX_MEDIA_BYTES, AUDIO_FETCH)
+        }],
+        ['yt-dlp', async () => {
+            const { ytdlpDownload } = require('../lib/ytdlp')
+            const r = await withTimeout(ytdlpDownload(videoUrl, { kind: 'audio', maxBytes: MAX_MEDIA_BYTES }), 120000, 'YTDLP')
+            return r.buffer
+        }]
+    ]
+
+    // optional extra APIs from env: YT_MP3_APIS="https://a/api?url=,https://b/api?url="
+    const extras = (process.env.YT_MP3_APIS || '').split(',').map(s => s.trim()).filter(Boolean)
+    extras.forEach((base, i) => steps.splice(2 + i, 0, ['extra ' + base, () => viaApi(base, videoUrl)]))
+
+    let last
+    for (const [name, run] of steps) {
+        try { return await run() }
+        catch (e) {
+            if (e?.message === 'FILE_TOO_LARGE') throw e
+            console.log(`[CSONG] ${name} failed:`, e?.message || e)
+            last = e
+        }
     }
-    let ytdlpDownload
-    try { ({ ytdlpDownload } = require('../lib/ytdlp')) } catch { throw new Error('API_FAIL') }
-    return (await ytdlpDownload(videoUrl, { kind: 'audio', maxBytes: MAX_MEDIA_BYTES })).buffer
+    throw last || new Error('API_FAIL')
 }
 
 async function downloadQuotedAudio(audioNode) {
@@ -478,6 +542,7 @@ function friendly(e) {
     if (msg === 'FILE_TOO_LARGE') return 'That file is too large.'
     if (msg === 'TOO_LONG') return 'That song is too long.'
     if (msg === 'NO_AUDIO') return 'The replied message is not an audio.'
+    if (msg === 'API_FAIL') return 'Could not download that song right now. Try again later.'
     if (msg.startsWith('FFMPEG')) return 'Could not convert the audio. Try another song.'
     return 'Could not send the song: ' + msg.slice(0, 150)
 }
