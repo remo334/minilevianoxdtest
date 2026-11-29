@@ -1,4 +1,4 @@
-//Xeno Exe
+// Monjan Nick
 const mime = require('mime-types')
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys')
 const { cmd } = require('../command')
@@ -40,9 +40,9 @@ async function download(sel) {
     return Buffer.concat(chunks)
 }
 
-const BASE = (process.env.XENODRIVE_BASE || 'https://xenoexex.onrender.com').replace(/\/+$/, '')
+const BASE = (process.env.LEVIANO_BASE || process.env.LEVIANO_BASE || 'https://levianoxd.orionbey76.workers.dev').replace(/\/+$/, '')
 const CHUNK = 8 * 1024 * 1024
-const UA = 'Mozilla/5.0 (compatible; XenoXD/1.0)'
+const UA = 'Mozilla/5.0 (compatible; LevianoXD/1.0)'
 const TIMEOUT = 120000
 const POLL_MS = 1000
 const POLL_MAX = 180
@@ -59,14 +59,19 @@ async function api(path, opts = {}) {
     const text = await res.text()
     let json = null
     try { json = JSON.parse(text) } catch {}
-    if (!res.ok || json?.error) throw new Error('UPLOAD_FAILED:' + res.status + ' ' + (json?.error || text.slice(0, 120)))
+    if (!res.ok || json?.error) {
+        throw new Error('UPLOAD_FAILED:' + res.status + ' ' + (json?.error || text.slice(0, 120)))
+    }
     return json || {}
 }
 
 function findLink(o) {
     if (!o || typeof o !== 'object') return null
     const f = o.file && typeof o.file === 'object' ? o.file : o
-    const cand = [o.link, o.url, o.shareUrl, o.share_url, o.shareLink, f.link, f.url, f.shareUrl, f.share_url, f.shareLink]
+    const cand = [
+        o.link, o.url, o.shareUrl, o.share_url, o.shareLink, o.downloadUrl, o.download_url,
+        f.link, f.url, f.shareUrl, f.share_url, f.shareLink, f.downloadUrl, f.download_url
+    ]
     for (const c of cand) {
         if (typeof c !== 'string' || !c.trim()) continue
         const v = c.trim()
@@ -82,7 +87,11 @@ async function uploadToDrive(buffer, fileName, mimetype) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: fileName, size: buffer.length, mime: mimetype })
     })
-    const id = init.id
+
+    const directInitLink = findLink(init)
+    if (directInitLink && !init.id) return directInitLink
+
+    const id = init.id ?? init.uploadId ?? init.upload_id
     if (!id) throw new Error('UPLOAD_FAILED:init')
 
     try {
@@ -93,7 +102,9 @@ async function uploadToDrive(buffer, fileName, mimetype) {
                 body: buffer.subarray(i * CHUNK, (i + 1) * CHUNK)
             })
         }
-        await api(`/api/upload/${id}/complete`, { method: 'POST' })
+        const completeRes = await api(`/api/upload/${id}/complete`, { method: 'POST' })
+        const directCompleteLink = findLink(completeRes)
+        if (directCompleteLink && completeRes.status === 'done') return directCompleteLink
     } catch (e) {
         api(`/api/upload/${id}`, { method: 'DELETE' }).catch(() => {})
         throw e
@@ -103,10 +114,9 @@ async function uploadToDrive(buffer, fileName, mimetype) {
     for (let i = 0; i < POLL_MAX; i++) {
         await sleep(POLL_MS)
         st = await api(`/api/upload/${id}`)
-        if (st.status === 'done' || st.status === 'error') break
+        if (st.status === 'done' || st.status === 'error' || findLink(st)) break
     }
     if (st.status === 'error') throw new Error('UPLOAD_FAILED:' + (st.error || 'processing'))
-    if (st.status !== 'done') throw new Error('timeout')
 
     let fileId = st.fileId ?? st.file_id ?? st.file?.id ?? st.fileID ?? null
     const direct = findLink(st)
@@ -131,6 +141,7 @@ async function uploadToDrive(buffer, fileName, mimetype) {
         const l = findLink(shared)
         if (l) return l
     } catch {}
+
     return `${BASE}/api/files/${fileId}/stream`
 }
 
@@ -144,8 +155,8 @@ const friendly = (e) => {
 
 cmd({
     pattern: "url",
-    alias: ["tourl", "upload", "xenodrive"],
-    desc: "Upload media to Xeno Drive and get a link. Usage: reply to media with /url",
+    alias: ["tourl", "upload", "leviano"],
+    desc: "Upload media to Leviano Drive and get a link. Usage: reply to media with /url",
     category: "tools",
     react: "🔗",
     filename: __filename
@@ -162,9 +173,14 @@ async (conn, mek, m, { from, q, quoted, prefix, sender, reply }) => {
         const buffer = await download(sel)
         const mimetype = sel.node.mimetype || 'application/octet-stream'
         const ext = mime.extension(String(mimetype).split(';')[0]) || 'bin'
-        const fileName = sel.node.fileName || `xenoxd_${Date.now()}.${ext}`
+        const fileName = sel.node.fileName || `leviano_${Date.now()}.${ext}`
 
         const link = await uploadToDrive(buffer, fileName, mimetype)
+        await conn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {})
         await reply(`*${link}*`)
-    } catch (e) { console.log('[URL]', e?.message || e); reply(friendly(e)) }
+    } catch (e) {
+        console.log('[URL]', e?.message || e)
+        await conn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {})
+        reply(friendly(e))
+    }
 })
