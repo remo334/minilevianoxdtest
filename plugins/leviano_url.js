@@ -1,4 +1,4 @@
-// Leviano XD Uploader (Debug + Multi-Endpoint Fallback)
+// Leviano XD Uploader (Debug Mode)
 const mime = require('mime-types')
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys')
 const { cmd } = require('../command')
@@ -60,7 +60,7 @@ async function api(path, opts = {}) {
     let json = null
     try { json = JSON.parse(text) } catch {}
     if (!res.ok || json?.error) {
-        throw new Error(`UPLOAD_FAILED:${path}:${res.status}:${json?.error || text.slice(0, 180)}`)
+        throw new Error(`UPLOAD_FAILED [${path}] (${res.status}): ${json?.error || text.slice(0, 140)}`)
     }
     return json ?? text
 }
@@ -94,7 +94,7 @@ async function tryChunkedUpload(buffer, fileName, mimetype) {
     if (directInitLink && !init.id) return directInitLink
 
     const id = init.id ?? init.uploadId ?? init.upload_id
-    if (!id) throw new Error('UPLOAD_FAILED:init:missing_id')
+    if (!id) throw new Error('UPLOAD_FAILED [/api/upload/init]: missing id')
 
     try {
         for (let i = 0; i * CHUNK < buffer.length; i++) {
@@ -118,7 +118,7 @@ async function tryChunkedUpload(buffer, fileName, mimetype) {
         st = await api(`/api/upload/${id}`)
         if (st.status === 'done' || st.status === 'error' || findLink(st)) break
     }
-    if (st.status === 'error') throw new Error('UPLOAD_FAILED:poll:' + (st.error || 'processing'))
+    if (st.status === 'error') throw new Error(`UPLOAD_FAILED [poll]: ${st.error || 'processing'}`)
 
     let fileId = st.fileId ?? st.file_id ?? st.file?.id ?? st.fileID ?? null
     const direct = findLink(st)
@@ -132,7 +132,7 @@ async function tryChunkedUpload(buffer, fileName, mimetype) {
         const l = findLink(hit)
         if (!fileId && l) return l
     }
-    if (!fileId) throw new Error('UPLOAD_FAILED:no_file_id')
+    if (!fileId) throw new Error('UPLOAD_FAILED [fileId]: no file id')
 
     try {
         const shared = await api(`/api/files/${fileId}/share`, {
@@ -173,7 +173,7 @@ async function tryDirectUpload(buffer, fileName, mimetype) {
         }
     }
 
-    throw lastErr || new Error('UPLOAD_FAILED:direct_endpoints')
+    throw lastErr || new Error('UPLOAD_FAILED [direct]: no matching route')
 }
 
 async function uploadToDrive(buffer, fileName, mimetype) {
@@ -188,9 +188,9 @@ async function uploadToDrive(buffer, fileName, mimetype) {
 const friendly = (e) => {
     const m = String(e?.message || e)
     if (m === 'FILE_TOO_LARGE') return `That file is larger than ${MAX_BYTES / 1024 / 1024} MB.`
-    if (m.startsWith('UPLOAD_FAILED')) return 'Upload failed. Try again in a moment.'
+    if (m.startsWith('UPLOAD_FAILED')) return `Upload failed: ${m}`
     if (/timeout|aborted/i.test(m)) return 'The upload took too long. Try a smaller file.'
-    return '_SORRY, ERROR. TRY AGAIN_'
+    return `_SORRY, ERROR. TRY AGAIN_ (${m})`
 }
 
 cmd({
