@@ -1,4 +1,4 @@
-// Monjan Nick
+// Leviano XD Uploader (Debug + Multi-Endpoint Fallback)
 const mime = require('mime-types')
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys')
 const { cmd } = require('../command')
@@ -40,7 +40,7 @@ async function download(sel) {
     return Buffer.concat(chunks)
 }
 
-const BASE = (process.env.LEVIANO_BASE || process.env.LEVIANO_BASE || 'https://levianoxd.orionbey76.workers.dev').replace(/\/+$/, '')
+const BASE = (process.env.LEVIANO_BASE || process.env.XENODRIVE_BASE || 'https://levianoxd.orionbey76.workers.dev').replace(/\/+$/, '')
 const CHUNK = 8 * 1024 * 1024
 const UA = 'Mozilla/5.0 (compatible; LevianoXD/1.0)'
 const TIMEOUT = 120000
@@ -60,17 +60,19 @@ async function api(path, opts = {}) {
     let json = null
     try { json = JSON.parse(text) } catch {}
     if (!res.ok || json?.error) {
-        throw new Error('UPLOAD_FAILED:' + res.status + ' ' + (json?.error || text.slice(0, 120)))
+        throw new Error(`UPLOAD_FAILED:${path}:${res.status}:${json?.error || text.slice(0, 180)}`)
     }
-    return json || {}
+    return json ?? text
 }
 
 function findLink(o) {
     if (!o || typeof o !== 'object') return null
     const f = o.file && typeof o.file === 'object' ? o.file : o
+    const d = o.data && typeof o.data === 'object' ? o.data : {}
     const cand = [
-        o.link, o.url, o.shareUrl, o.share_url, o.shareLink, o.downloadUrl, o.download_url,
-        f.link, f.url, f.shareUrl, f.share_url, f.shareLink, f.downloadUrl, f.download_url
+        o.link, o.url, o.shareUrl, o.share_url, o.shareLink, o.downloadUrl, o.download_url, o.rawUrl, o.raw_url,
+        f.link, f.url, f.shareUrl, f.share_url, f.shareLink, f.downloadUrl, f.download_url,
+        d.link, d.url, d.shareUrl, d.share_url, d.shareLink, d.downloadUrl, d.download_url
     ]
     for (const c of cand) {
         if (typeof c !== 'string' || !c.trim()) continue
@@ -81,7 +83,7 @@ function findLink(o) {
     return null
 }
 
-async function uploadToDrive(buffer, fileName, mimetype) {
+async function tryChunkedUpload(buffer, fileName, mimetype) {
     const init = await api('/api/upload/init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -92,7 +94,7 @@ async function uploadToDrive(buffer, fileName, mimetype) {
     if (directInitLink && !init.id) return directInitLink
 
     const id = init.id ?? init.uploadId ?? init.upload_id
-    if (!id) throw new Error('UPLOAD_FAILED:init')
+    if (!id) throw new Error('UPLOAD_FAILED:init:missing_id')
 
     try {
         for (let i = 0; i * CHUNK < buffer.length; i++) {
@@ -104,7 +106,7 @@ async function uploadToDrive(buffer, fileName, mimetype) {
         }
         const completeRes = await api(`/api/upload/${id}/complete`, { method: 'POST' })
         const directCompleteLink = findLink(completeRes)
-        if (directCompleteLink && completeRes.status === 'done') return directCompleteLink
+        if (directCompleteLink && (completeRes.status === 'done' || !completeRes.status)) return directCompleteLink
     } catch (e) {
         api(`/api/upload/${id}`, { method: 'DELETE' }).catch(() => {})
         throw e
@@ -116,7 +118,7 @@ async function uploadToDrive(buffer, fileName, mimetype) {
         st = await api(`/api/upload/${id}`)
         if (st.status === 'done' || st.status === 'error' || findLink(st)) break
     }
-    if (st.status === 'error') throw new Error('UPLOAD_FAILED:' + (st.error || 'processing'))
+    if (st.status === 'error') throw new Error('UPLOAD_FAILED:poll:' + (st.error || 'processing'))
 
     let fileId = st.fileId ?? st.file_id ?? st.file?.id ?? st.fileID ?? null
     const direct = findLink(st)
@@ -130,7 +132,7 @@ async function uploadToDrive(buffer, fileName, mimetype) {
         const l = findLink(hit)
         if (!fileId && l) return l
     }
-    if (!fileId) throw new Error('UPLOAD_FAILED:no file id')
+    if (!fileId) throw new Error('UPLOAD_FAILED:no_file_id')
 
     try {
         const shared = await api(`/api/files/${fileId}/share`, {
@@ -143,6 +145,44 @@ async function uploadToDrive(buffer, fileName, mimetype) {
     } catch {}
 
     return `${BASE}/api/files/${fileId}/stream`
+}
+
+async function tryDirectUpload(buffer, fileName, mimetype) {
+    const endpoints = ['/api/upload', '/upload']
+    let lastErr = null
+
+    for (const ep of endpoints) {
+        try {
+            const form = new FormData()
+            form.append('file', new Blob([buffer], { type: mimetype }), fileName)
+            form.append('name', fileName)
+            form.append('mime', mimetype)
+
+            const res = await api(ep, {
+                method: 'POST',
+                body: form
+            })
+
+            if (typeof res === 'string' && isUrl(res.trim())) return res.trim()
+            const link = findLink(res)
+            if (link) return link
+            const id = res?.id ?? res?.fileId ?? res?.file_id ?? res?.data?.id
+            if (id) return `${BASE}/api/files/${id}/stream`
+        } catch (e) {
+            lastErr = e
+        }
+    }
+
+    throw lastErr || new Error('UPLOAD_FAILED:direct_endpoints')
+}
+
+async function uploadToDrive(buffer, fileName, mimetype) {
+    try {
+        return await tryChunkedUpload(buffer, fileName, mimetype)
+    } catch (chunkErr) {
+        console.log('[URL_CHUNK_FAIL]', chunkErr?.message || chunkErr)
+        return await tryDirectUpload(buffer, fileName, mimetype)
+    }
 }
 
 const friendly = (e) => {
@@ -179,7 +219,7 @@ async (conn, mek, m, { from, q, quoted, prefix, sender, reply }) => {
         await conn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {})
         await reply(`*${link}*`)
     } catch (e) {
-        console.log('[URL]', e?.message || e)
+        console.log('[URL_ERR]', e?.message || e)
         await conn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {})
         reply(friendly(e))
     }
