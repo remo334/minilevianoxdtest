@@ -9,6 +9,8 @@ const { getSettings } = require('../lib/settings')
 
 const DEFAULT_ALIVE = '*Hi {user}!*\n\n{bot} is alive.\nUptime: {uptime}'
 const MAX_ALIVE = 1000
+// direct image / video links inside the alive message
+const MEDIA_RE = /https?:\/\/\S+?\.(?:jpe?g|png|webp|mp4)(?:\?\S*)?(?=\s|$)/gi
 
 const aliveSchema = new mongoose.Schema({
     sessionId: { type: String, unique: true, index: true },
@@ -83,6 +85,19 @@ async (conn, mek, m, { from, body, prefix, isOwner, pushname, sessionId, reply }
 
         const { botName } = await getSettings(sessionId)
         const values = { user: pushname, bot: botName, uptime: uptimeText() }
-        reply(template.replace(/\{(user|bot|uptime)\}/g, (_, key) => values[key]))
+        // with several links, one is picked at random
+        const links = template.match(MEDIA_RE) || []
+        const url = links[Math.floor(Math.random() * links.length)]
+        const text = template.replace(MEDIA_RE, '').trim()
+            .replace(/\{(user|bot|uptime)\}/g, (_, key) => values[key])
+
+        if (!url) return reply(text)
+        const type = /\.mp4(\?|$)/i.test(url) ? 'video' : 'image'
+        try {
+            await conn.sendMessage(from, { [type]: { url }, caption: text }, { quoted: mek })
+        } catch (e) {
+            console.log(e)
+            await reply(text || 'Could not load the alive media. Check the link.')
+        }
     } catch (e) { console.log(e); reply('Could not run the alive command.') }
 })
