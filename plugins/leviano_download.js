@@ -32,7 +32,7 @@ const waitTurn = async (id, conn, from, mek) => {
 }
 
 const cooldown = (id) => {
-    const wait = lastUse.get(id) + COOLDOWN_MS - Date.now()
+    const wait = (lastUse.get(id) || 0) + COOLDOWN_MS - Date.now()
     if (wait > 0) return Math.ceil(wait / 1000)
     lastUse.set(id, Date.now())
     return 0
@@ -69,10 +69,13 @@ async function fetchSafe(u, hops = 4, extraHeaders = {}) {
             validateStatus: s => s < 400,
             headers: { 'User-Agent': 'Mozilla/5.0', ...extraHeaders }
         })
-        if (res.status >= 300 && res.headers.location) {
+        if (res.status >= 300) {
             res.data.destroy()
-            current = new URL(res.headers.location, current).href
-            continue
+            if (res.headers.location) {
+                current = new URL(res.headers.location, current).href
+                continue
+            }
+            throw new Error(`HTTP_${res.status}`)
         }
         return { res, url: current }
     }
@@ -83,13 +86,15 @@ function toBuffer(stream, max = MAX_BYTES) {
     return new Promise((resolve, reject) => {
         const chunks = []
         let size = 0
+        let done = false
         stream.on('data', c => {
+            if (done) return
             size += c.length
-            if (size > max) { stream.destroy(); return reject(new Error('FILE_TOO_LARGE')) }
+            if (size > max) { done = true; stream.destroy(); return reject(new Error('FILE_TOO_LARGE')) }
             chunks.push(c)
         })
-        stream.on('end', () => resolve(Buffer.concat(chunks)))
-        stream.on('error', reject)
+        stream.on('end', () => { if (!done) { done = true; resolve(Buffer.concat(chunks)) } })
+        stream.on('error', e => { if (!done) { done = true; reject(e) } })
     })
 }
 
@@ -122,9 +127,10 @@ async function resolveVideo(q) {
     if (id) {
         // if the direct id lookup fails, fall back to a normal search
         try { video = await yts({ videoId: id }) }
-        catch (e) { video = (await yts(q)).videos[0] }
+        catch (e) { video = null }
+        if (!video) video = (await yts(q))?.videos?.[0]
     } else {
-        video = (await yts(q)).videos[0]
+        video = (await yts(q))?.videos?.[0]
     }
     if (!video) throw new Error('NO_RESULT')
     if (video.seconds > MAX_MINUTES * 60) throw new Error('TOO_LONG')
@@ -191,10 +197,13 @@ async function searchSong(q) {
 }
 
 // run a step with a hard timeout so one dead API can't stall the whole chain
-const withTimeout = (p, ms, name) => Promise.race([
-    p,
-    new Promise((_, rej) => setTimeout(() => rej(new Error(`${name}_TIMEOUT`)), ms))
-])
+const withTimeout = (p, ms, name) => {
+    let t
+    return Promise.race([
+        p,
+        new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${name}_TIMEOUT`)), ms) })
+    ]).finally(() => clearTimeout(t))
+}
 
 // fetch a media link safely (with Referer + retries) and return { buffer, mime }
 async function grab(link, expect = 'audio') {
@@ -335,7 +344,13 @@ async (conn, mek, m, { from, q, prefix, sender, reply }) => {
             if (['FILE_TOO_LARGE', 'BLOCKED_URL', 'BAD_URL'].includes(err.message)) throw err
             // last resort: let WhatsApp fetch the public URL itself
             console.log('[PLAY] buffer path failed, trying direct url:', err.message)
-            const link = await xenoLink(v.url).catch(() => jerryLink(v.url, 'audio', undefined, 30000))
+            let link
+            try {
+                link = await xenoLink(v.url).catch(() => jerryLink(v.url, 'audio', undefined, 30000))
+                await assertPublic(link)
+            } catch (fallbackErr) {
+                throw err.message === 'YT_BLOCKED' ? err : fallbackErr
+            }
             audioMsg = { audio: { url: link }, mimetype: 'audio/mpeg', fileName: `${v.title}.mp3` }
         }
 
@@ -369,7 +384,7 @@ cmd({
 async (conn, mek, m, { from, q, prefix, reply }) => {
     try {
         if (!q) return reply(`Usage: ${prefix}yts <search words>`)
-        const list = (await yts(q)).videos.slice(0, 8)
+        const list = ((await yts(q))?.videos || []).slice(0, 8)
         if (!list.length) return reply('No results found.')
 
         // 1) Card carousel (starcore): one card per result, each with Copy link + Open buttons
@@ -436,9 +451,12 @@ async (conn, mek, m, { from, q, prefix, sender, getSettings, reply }) => {
         await waitReact(conn, from, mek)
         const { data } = await axios.post('https://www.tikwm.com/api/', new URLSearchParams({ url: q.trim(), hd: '1' }), { timeout: 20000 })
         const d = data?.data
-        const link = d?.hdplay || d?.play
-        if (!link) throw new Error('NO_RESULT')
+        const rawLink = d?.hdplay || d?.play
+        if (!rawLink) throw new Error('NO_RESULT')
+        const link = new URL(rawLink, 'https://www.tikwm.com').href
         const { res } = await fetchSafe(link)
+        const size = Number(res.headers['content-length'] || 0)
+        if (size > MAX_BYTES) { res.data.destroy(); throw new Error('FILE_TOO_LARGE') }
         const video = await toBuffer(res.data)
         await conn.sendMessage(from, { video, mimetype: 'video/mp4', caption: CUSTOM || `*${d.title || 'TikTok video'}*\n${d.author?.nickname || ''}` }, { quoted: mek })
     } catch (e) { console.log(e); reply(friendly(e)) }
@@ -466,7 +484,7 @@ async (conn, mek, m, { from, q, prefix, quoted, sender, getSettings, reply }) =>
         if (!(await waitTurn(sender, conn, from, mek))) return
 
         const igUrl = match[0].split('?')[0]
-        await conn.sendMessage(from, { react: { text: '⏳', key: mek.key } })
+        await conn.sendMessage(from, { react: { text: '⏳', key: mek.key } }).catch(() => {})
 
         const { data } = await axios.get(IG_API + encodeURIComponent(igUrl), { timeout: 30000 })
         const items = Array.isArray(data?.data) ? data.data.filter(i => i?.url) : []
@@ -489,7 +507,7 @@ async (conn, mek, m, { from, q, prefix, quoted, sender, getSettings, reply }) =>
         }
 
         if (!sent) throw lastErr || new Error('NO_RESULT')
-        await conn.sendMessage(from, { react: { text: '✅', key: mek.key } })
+        await conn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {})
     } catch (e) {
         console.log(e)
         conn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {})
@@ -610,7 +628,9 @@ async (conn, mek, m, { from, q, prefix, sender, reply }) => {
         const buffer = await toBuffer(res.data)
         const mime = (res.headers['content-type'] || 'application/octet-stream').split(';')[0].trim()
         const disp = /filename\*?=(?:UTF-8'')?"?([^";]+)/i.exec(res.headers['content-disposition'] || '')
-        const name = decodeURIComponent(disp?.[1] || new URL(url).pathname.split('/').pop() || 'file') || 'file'
+        const rawName = (disp?.[1] || new URL(url).pathname.split('/').pop() || 'file').trim()
+        let name = 'file'
+        try { name = decodeURIComponent(rawName) || 'file' } catch { name = rawName || 'file' }
         let msg
         if (mime.startsWith('image/')) msg = { image: buffer, caption: name }
         else if (mime.startsWith('video/')) msg = { video: buffer, mimetype: mime, caption: name }
