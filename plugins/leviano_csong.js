@@ -11,8 +11,8 @@ const config = require('../config')
 const { cmd } = require('../command')
 
 const SEARCH_API = 'https://xenoytserch.vercel.app/api/ytsearch?q='
-const DOWNLOAD_API = 'https://xenoytdl-2.vercel.app/api/youtube?url='
-const XENOSIR_API = process.env.XENO_API || 'https://xenosirapis.zone.id/api/ytmp3dl?url='
+const DOWNLOAD_API = 'https://zellrayy.com/download/ytplaymusic/v2?q='
+const XENOSIR_API = process.env.XENO_API || 'https://zellrayy.com/download/ytplaymusic/v2?q='
 const FFMPEG_TIMEOUT = 120000
 
 const CONTACT_NAME = 'LEVIANO XER'
