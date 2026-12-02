@@ -113,6 +113,45 @@ const YT_RE = /(youtu\.be\/|youtube\.com\/(watch|shorts|live))/i
 
 const YT_ID_RE = /(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:[^\s&]*&)*v=|shorts\/|live\/|embed\/))([A-Za-z0-9_-]{11})/i
 
+// backup search: reads the YouTube results page directly (used when yt-search breaks)
+async function scrapeSearch(q) {
+    const { data } = await axios.get('https://www.youtube.com/results', {
+        params: { search_query: q }, timeout: 20000,
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Accept-Language': 'en-US,en;q=0.9', Cookie: 'CONSENT=YES+1' }
+    })
+    const json = (String(data).match(/ytInitialData\s*=\s*(\{[\s\S]*?\});\s*<\/script>/) || [])[1]
+    if (!json) throw new Error('SEARCH_PARSE_FAIL')
+    const out = []
+    const walk = (o) => {
+        if (!o || typeof o !== 'object') return
+        const v = o.videoRenderer
+        if (v?.videoId) {
+            const timestamp = v.lengthText?.simpleText || ''
+            out.push({
+                url: `https://youtube.com/watch?v=${v.videoId}`,
+                title: v.title?.runs?.map(x => x.text).join('') || 'YouTube video',
+                thumbnail: `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+                author: { name: v.ownerText?.runs?.[0]?.text || '' },
+                timestamp,
+                seconds: toSeconds(timestamp),
+                views: Number(String(v.viewCountText?.simpleText || '').replace(/\D/g, '')) || 0
+            })
+            return
+        }
+        Object.values(o).forEach(walk)
+    }
+    walk(JSON.parse(json))
+    return out
+}
+
+async function searchList(q) {
+    try {
+        const list = (await yts(q))?.videos || []
+        if (list.length) return list
+    } catch (e) { console.log('[SEARCH] yt-search failed:', e?.message || e) }
+    return scrapeSearch(q)
+}
+
 async function resolveVideo(q) {
     let video
     const id = (String(q).match(YT_ID_RE) || [])[1]
@@ -120,9 +159,9 @@ async function resolveVideo(q) {
         // if the direct id lookup fails, fall back to a normal search
         try { video = await yts({ videoId: id }) }
         catch (e) { video = null }
-        if (!video) video = (await yts(q))?.videos?.[0]
+        if (!video) video = (await searchList(id)).find(x => x.url.includes(id))
     } else {
-        video = (await yts(q))?.videos?.[0]
+        video = (await searchList(q))[0]
     }
     if (!video) throw new Error('NO_RESULT')
     if (video.seconds > MAX_MINUTES * 60) throw new Error('TOO_LONG')
@@ -347,14 +386,23 @@ cmd({
     filename: __filename
 },
 async (conn, mek, m, { from, q, prefix, sender, reply }) => {
+    let searchError = ''
     try {
         if (!q) return reply(`Usage: ${prefix}play <song name or YouTube link>`)
         if (!(await waitTurn(sender, conn, from, mek))) return
 
         await waitReact(conn, from, mek)
-        const v = await searchSong(q.trim())
-        if (toSeconds(v.duration) > MAX_MINUTES * 60) throw new Error('TOO_LONG')
-        await sendInfo(conn, from, mek, v, 'Downloading audio…', reply)
+        let v
+        try {
+            v = await searchSong(q.trim())
+            await sendInfo(conn, from, mek, v, 'Downloading audio…', reply)
+        } catch (e) {
+            if (e.message === 'TOO_LONG') throw e
+            // search is down: ZellRayy can search by name itself
+            console.log('[PLAY] search failed:', e?.message || e)
+            searchError = e?.message || String(e)
+            v = { url: q.trim(), title: q.trim() }
+        }
 
         let audioMsg
         try {
@@ -373,7 +421,8 @@ async (conn, mek, m, { from, q, prefix, sender, reply }) => {
                 link = await zellLink(v.url).catch(() => jerryLink(v.url, 'audio', undefined, 30000))
                 await assertPublic(link)
             } catch (fallbackErr) {
-                throw err.message === 'YT_BLOCKED' ? err : fallbackErr
+                console.log('[PLAY] direct url failed:', fallbackErr?.message || fallbackErr)
+                throw err
             }
             audioMsg = { audio: { url: link }, mimetype: 'audio/mpeg', fileName: `${v.title}.mp3` }
         }
@@ -383,7 +432,7 @@ async (conn, mek, m, { from, q, prefix, sender, reply }) => {
     } catch (e) {
         console.log('[PLAY] error:', e)
         conn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {})
-        reply(friendly(e))
+        reply(`${friendly(e)}\n\nReason: ${String(e?.message || e).slice(0, 150)}${searchError ? `\nSearch: ${searchError.slice(0, 150)}` : ''}`)
     }
 })
 
@@ -437,7 +486,7 @@ cmd({
 async (conn, mek, m, { from, q, prefix, reply }) => {
     try {
         if (!q) return reply(`Usage: ${prefix}yts <search words>`)
-        const list = ((await yts(q))?.videos || []).slice(0, 8)
+        const list = (await searchList(q)).slice(0, 8)
         if (!list.length) return reply('No results found.')
 
         // 1) Card carousel (starcore): one card per result, each with Copy link + Open buttons
