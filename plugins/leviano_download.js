@@ -231,7 +231,7 @@ async function grab(link, expect = 'audio') {
 }
 
 // xenosirapis.zone.id (set XENO_API to override)
-const XENO_API = process.env.XENO_API || 'https://xenosirapis.zone.id/api/ytmp3dl?url='
+const XENO_API = process.env.XENO_API || 'https://zellrayy.com/download/ytplaymusic/v2?q='
 
 async function xenoLink(videoUrl) {
     const { data } = await axios.get(XENO_API + encodeURIComponent(videoUrl), {
