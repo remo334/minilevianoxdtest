@@ -3,15 +3,14 @@ const axios = require('axios')
 const dns = require('dns').promises
 const net = require('net')
 const yts = require('yt-search')
-const config = require('../config')
 const { cmd } = require('../command')
 
 const { ytdlpDownload } = require('../lib/ytdlp')
 const { savetubeDownload } = require('../lib/savetube')
 
-const MAX_MB = config.DL_MAX_MB || 500
+const MAX_MB = 500
 const MAX_BYTES = MAX_MB * 1024 * 1024
-const MAX_MINUTES = config.DL_MAX_MINUTES || 100
+const MAX_MINUTES = 100
 const COOLDOWN_MS = 8000
 const lastUse = new Map()
 
@@ -29,13 +28,6 @@ const waitTurn = async (id, conn, from, mek) => {
         await new Promise(r => setTimeout(r, delay))
     }
     return true
-}
-
-const cooldown = (id) => {
-    const wait = (lastUse.get(id) || 0) + COOLDOWN_MS - Date.now()
-    if (wait > 0) return Math.ceil(wait / 1000)
-    lastUse.set(id, Date.now())
-    return 0
 }
 
 function isPrivateIp(ip) {
@@ -112,7 +104,7 @@ const friendly = (e) => {
     if (m === 'TOO_LONG') return `Video is longer than ${MAX_MINUTES} minutes.`
     if (m === 'NO_RESULT') return 'No results found.'
     if (m === 'NO_MEDIA') return 'Could not find a video or photo in that post.'
-    if (m === 'YT_BLOCKED') return 'YouTube is blocking this server right now. Add a cookies file (YTDLP_COOKIES) or try again later.'
+    if (m === 'YT_BLOCKED') return 'YouTube is blocking this server right now. Try again later.'
     if (['YTDLP_FAILED', 'NO_YTDL', 'API_FAIL'].includes(m)) return 'Could not download that video right now. Try another link or try again later.'
     return sorry()
 }
@@ -137,16 +129,8 @@ async function resolveVideo(q) {
     return video
 }
 
-const card = (v) => `𝑳𝜺𝝂𝜾⃮⃯⃔𝜶𝜼𝝄♪🤍\n\n *${v.title}*\n\n࿇ ${v.author?.name || 'Unknown'}\n࿇ ${v.timestamp}\n࿇ ${Number(v.views || 0).toLocaleString()}\n࿇ ${v.url}`
-
 const toSeconds = (d) => String(d || '').split(':').reduce((a, b) => a * 60 + (Number(b) || 0), 0)
 
-// ---- jerrycoder.zone.id YouTube API
-const BASE = (process.env.JERRY_API_BASE || 'https://www.jerrycoder.zone.id').replace(/\/+$/, '')
-const PATHS = {
-    audio: process.env.JERRY_MP3_PATH || '/ytmp3dl',
-    video: process.env.JERRY_MP4_PATH || '/ytmp4dl'
-}
 const PREFERRED = ['downloadUrl', 'download_url', 'download', 'dl_url', 'dl', 'link', 'audio', 'mp3', 'video', 'mp4', 'url', 'src']
 // never treat the YouTube page or a thumbnail as the media file
 const NOT_MEDIA = /youtu\.be\/|youtube\.com\/|ytimg\.com\/|\.(jpe?g|png|webp|gif)(\?|$)/i
@@ -167,6 +151,51 @@ function findLink(obj) {
         return null
     }
     return walk(obj)
+}
+
+// ---- ZellRayy API (main)  https://zellrayy.com/docs
+const ZELL_BASE = 'https://zellrayy.com'
+const ZELL = {
+    audio: {
+        path: '/download/ytplaymusic/v2',
+        param: 'q'
+    },
+    video: {
+        // zellrayy docs il ulla mp4 endpoint path ivide idu, eg: '/download/...'
+        path: '',
+        param: 'url'
+    }
+}
+
+async function zellLink(query, kind = 'audio') {
+    const { path, param } = ZELL[kind]
+    if (!path) throw new Error('API_FAIL')
+    try {
+        const { data } = await axios.get(ZELL_BASE + path, {
+            params: { [param]: query }, timeout: 30000, headers: { 'User-Agent': 'Mozilla/5.0' }
+        })
+        if (data?.status === false || data?.success === false) {
+            console.log('[ZELL] api said no:', JSON.stringify(data).slice(0, 800))
+            throw new Error('API_FAIL')
+        }
+        const link = findLink(data)
+        if (!link) {
+            console.log('[ZELL] no link in response:', JSON.stringify(data).slice(0, 800))
+            throw new Error('API_FAIL')
+        }
+        // relative links ("/files/x.mp3") are already skipped by findLink
+        return link
+    } catch (e) {
+        if (e.response) console.log('[ZELL] HTTP', e.response.status, JSON.stringify(e.response.data).slice(0, 800))
+        throw e
+    }
+}
+
+// ---- jerrycoder.zone.id (backup)
+const BASE = 'https://www.jerrycoder.zone.id'
+const PATHS = {
+    audio: '/ytmp3dl',
+    video: '/ytmp4dl'
 }
 
 // kind: 'audio' | 'video'. Returns a direct download link.
@@ -230,33 +259,16 @@ async function grab(link, expect = 'audio') {
     throw last
 }
 
-// xenosirapis.zone.id (set XENO_API to override)
-const XENO_API = process.env.XENO_API || 'https://zellrayy.com/download/ytplaymusic/v2?q='
-
-async function xenoLink(videoUrl) {
-    const { data } = await axios.get(XENO_API + encodeURIComponent(videoUrl), {
-        timeout: 25000, headers: { 'User-Agent': 'Mozilla/5.0' }
-    })
-    if (data?.status === false || data?.success === false) throw new Error('API_FAIL')
-    const link = findLink(data)
-    if (!link) {
-        console.log('[XENO] no link in response:', JSON.stringify(data).slice(0, 500))
-        throw new Error('API_FAIL')
-    }
-    return link
+async function downloadViaZell(query, kind = 'audio') {
+    return grab(await withTimeout(zellLink(query, kind), 35000, 'ZELL'), kind)
 }
 
-async function downloadViaXeno(videoUrl) {
-    return grab(await withTimeout(xenoLink(videoUrl), 30000, 'XENO'))
+async function downloadViaJerry(videoUrl, kind = 'audio') {
+    return grab(await withTimeout(jerryLink(videoUrl, kind, undefined, 60000), 65000, 'JERRY'), kind)
 }
 
-async function downloadViaJerry(videoUrl) {
-    return grab(await withTimeout(jerryLink(videoUrl, 'audio', undefined, 25000), 30000, 'JERRY'))
-}
-
-// extra fallback APIs: set YT_MP3_APIS="https://a/api?url=,https://b/api?url="
-// (public APIs die often, so keep this list in env, not code)
-const EXTRA_APIS = (process.env.YT_MP3_APIS || '').split(',').map(s => s.trim()).filter(Boolean)
+// extra fallback APIs: ivide cherkkam, eg: ['https://a/api?url=']
+const EXTRA_APIS = []
 async function downloadViaExtra(videoUrl) {
     let last
     for (const base of EXTRA_APIS) {
@@ -275,9 +287,9 @@ async function downloadViaSavetube(videoUrl) {
     return grab(result.url)
 }
 
-async function downloadViaYtdlp(videoUrl) {
-    const r = await withTimeout(ytdlpDownload(videoUrl, { kind: 'audio', maxBytes: MAX_BYTES }), 120000, 'YTDLP')
-    return { buffer: r.buffer, mime: r.mime || 'audio/mpeg' }
+async function downloadViaYtdlp(videoUrl, kind = 'audio') {
+    const r = await withTimeout(ytdlpDownload(videoUrl, { kind, maxBytes: MAX_BYTES }), kind === 'video' ? 300000 : 120000, 'YTDLP')
+    return { buffer: r.buffer, mime: r.mime || (kind === 'video' ? 'video/mp4' : 'audio/mpeg') }
 }
 
 async function firstThatWorks(label, steps) {
@@ -296,14 +308,35 @@ async function firstThatWorks(label, steps) {
     throw last
 }
 
-// returns { buffer, mime }
-const downloadMp3 = (videoUrl) => firstThatWorks('YT-AUDIO', [
-    function xenoApi() { return downloadViaXeno(videoUrl) },
+// returns { buffer, mime }. title is optional (used for a second ZellRayy search)
+const downloadMp3 = (videoUrl, title) => firstThatWorks('YT-AUDIO', [
+    function zellByUrl() { return downloadViaZell(videoUrl) },
+    function zellByTitle() { if (!title) throw new Error('API_FAIL'); return downloadViaZell(title) },
     function savetubeApi() { return downloadViaSavetube(videoUrl) },
     function jerryApi() { return downloadViaJerry(videoUrl) },
     function extraApis() { return downloadViaExtra(videoUrl) },
     function ytDlp() { return downloadViaYtdlp(videoUrl) }
 ])
+
+const downloadMp4 = (videoUrl) => firstThatWorks('YT-VIDEO', [
+    function zellApi() { return downloadViaZell(videoUrl, 'video') },
+    function jerryApi() { return downloadViaJerry(videoUrl, 'video') },
+    function ytDlp() { return downloadViaYtdlp(videoUrl, 'video') }
+])
+
+const infoCaption = (v, status) => `*࿇${v.title}*\n\n࿇${v.channel || 'Unknown'}\n࿇ ${v.duration || '-'}\n࿇ ${v.views || '-'}\n࿇ ${v.url}\n\n${status}`
+
+// a bad thumbnail must never block the download
+async function sendInfo(conn, from, mek, v, status, reply) {
+    const caption = infoCaption(v, status)
+    try {
+        if (v.thumbnail) await conn.sendMessage(from, { image: { url: v.thumbnail }, caption }, { quoted: mek })
+        else await reply(caption)
+    } catch (e) {
+        console.log('[YT] thumbnail failed:', e.message)
+        await reply(caption).catch(() => {})
+    }
+}
 
 cmd({
     pattern: "play",
@@ -321,20 +354,11 @@ async (conn, mek, m, { from, q, prefix, sender, reply }) => {
         await waitReact(conn, from, mek)
         const v = await searchSong(q.trim())
         if (toSeconds(v.duration) > MAX_MINUTES * 60) throw new Error('TOO_LONG')
-
-        const caption = `*࿇${v.title}*\n\n࿇${v.channel || 'Unknown'}\n࿇ ${v.duration || '-'}\n࿇ ${v.views || '-'}\n࿇ ${v.url}\n\nDownloading audio…`
-        // a bad thumbnail must never block the download
-        try {
-            if (v.thumbnail) await conn.sendMessage(from, { image: { url: v.thumbnail }, caption }, { quoted: mek })
-            else await reply(caption)
-        } catch (e) {
-            console.log('[PLAY] thumbnail failed:', e.message)
-            await reply(caption).catch(() => {})
-        }
+        await sendInfo(conn, from, mek, v, 'Downloading audio…', reply)
 
         let audioMsg
         try {
-            const { buffer, mime } = await downloadMp3(v.url)
+            const { buffer, mime } = await downloadMp3(v.url, v.title)
             audioMsg = {
                 audio: buffer,
                 mimetype: /mp4|m4a|aac/.test(mime) ? 'audio/mp4' : 'audio/mpeg',
@@ -346,7 +370,7 @@ async (conn, mek, m, { from, q, prefix, sender, reply }) => {
             console.log('[PLAY] buffer path failed, trying direct url:', err.message)
             let link
             try {
-                link = await xenoLink(v.url).catch(() => jerryLink(v.url, 'audio', undefined, 30000))
+                link = await zellLink(v.url).catch(() => jerryLink(v.url, 'audio', undefined, 30000))
                 await assertPublic(link)
             } catch (fallbackErr) {
                 throw err.message === 'YT_BLOCKED' ? err : fallbackErr
@@ -358,6 +382,35 @@ async (conn, mek, m, { from, q, prefix, sender, reply }) => {
         await conn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {})
     } catch (e) {
         console.log('[PLAY] error:', e)
+        conn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {})
+        reply(friendly(e))
+    }
+})
+
+cmd({
+    pattern: "yt",
+    alias: ["video", "ytmp4"],
+    desc: "Download a YouTube video. Usage: /yt <name or link>",
+    category: "download",
+    react: "🎬",
+    filename: __filename
+},
+async (conn, mek, m, { from, q, prefix, sender, getSettings, reply }) => {
+    try {
+        if (!q) return reply(`Usage: ${prefix}yt <video name or YouTube link>`)
+        const CUSTOM = await customCaption(getSettings)
+        if (!(await waitTurn(sender, conn, from, mek))) return
+
+        await waitReact(conn, from, mek)
+        const v = await searchSong(q.trim())
+        if (toSeconds(v.duration) > MAX_MINUTES * 60) throw new Error('TOO_LONG')
+        await sendInfo(conn, from, mek, v, 'Downloading video…', reply)
+
+        const { buffer } = await downloadMp4(v.url)
+        await conn.sendMessage(from, { video: buffer, mimetype: 'video/mp4', caption: CUSTOM || `*${v.title}*` }, { quoted: mek })
+        await conn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {})
+    } catch (e) {
+        console.log('[YT] error:', e)
         conn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {})
         reply(friendly(e))
     }
@@ -394,7 +447,7 @@ async (conn, mek, m, { from, q, prefix, reply }) => {
                 const cards = list.filter(v => v.thumbnail || v.image).slice(0, 8).map(v => ({
                     image: { url: v.thumbnail || v.image },
                     caption: `*${String(v.title).slice(0, 90)}*\n⏱ ${v.timestamp || '-'}  •  👤 ${v.author?.name || '-'}\n👁 ${v.views ? v.views.toLocaleString() : '-'} views`,
-                    footer: `${prefix}play <link> to download`,
+                    footer: `${prefix}play <link> | ${prefix}yt <link>`,
                     nativeFlow: [
                         { text: '📋 Copy link', copy: v.url },
                         { text: '▶ Open', url: v.url }
@@ -425,7 +478,7 @@ async (conn, mek, m, { from, q, prefix, reply }) => {
         // 2) Fallback: image + text list
         const text = `*🔎 YouTube results for:* ${q}\n\n` + list.map((v, i) =>
             `*${i + 1}. ${v.title}*\n⏱ ${v.timestamp || '-'}  •  👤 ${v.author?.name || '-'}\n🔗 ${v.url}`).join('\n\n') +
-            `\n\n➤ Download audio: *${prefix}play <link>*`
+            `\n\n➤ Download audio: *${prefix}play <link>*\n➤ Download video: *${prefix}yt <link>*`
         const thumb = list[0].thumbnail || list[0].image
         if (thumb) {
             try { return await conn.sendMessage(from, { image: { url: thumb }, caption: text }, { quoted: mek }) }
@@ -484,7 +537,7 @@ async (conn, mek, m, { from, q, prefix, quoted, sender, getSettings, reply }) =>
         if (!(await waitTurn(sender, conn, from, mek))) return
 
         const igUrl = match[0].split('?')[0]
-        await conn.sendMessage(from, { react: { text: '⏳', key: mek.key } }).catch(() => {})
+        await waitReact(conn, from, mek)
 
         const { data } = await axios.get(IG_API + encodeURIComponent(igUrl), { timeout: 30000 })
         const items = Array.isArray(data?.data) ? data.data.filter(i => i?.url) : []
@@ -640,27 +693,6 @@ async (conn, mek, m, { from, q, prefix, sender, reply }) => {
     } catch (e) { console.log(e); reply(friendly(e)) }
 })
 
-const YT_UA = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' };
-
-function extractYouTubeId(input) {
-    const patterns = [
-        /youtube\.com\/shorts\/([a-zA-Z0-9_-]{11})/,
-        /youtube\.com\/live\/([a-zA-Z0-9_-]{11})/,
-        /youtube\.com\/watch\?(?:[^\s&]*&)*v=([a-zA-Z0-9_-]{11})/,
-        /youtu\.be\/([a-zA-Z0-9_-]{11})/,
-        /youtube\.com\/embed\/([a-zA-Z0-9_-]{11})/,
-        /youtube\.com\/v\/([a-zA-Z0-9_-]{11})/,
-        /^(?=[a-zA-Z0-9_-]*[0-9_-])([a-zA-Z0-9_-]{11})$/
-    ];
-    for (const re of patterns) {
-        const match = input.match(re);
-        if (match) return match[1];
-    }
-    return null;
-}
-
-const isHttp = (u) => typeof u === 'string' && /^https?:\/\//i.test(u);
-
-// NOTE: downloadMp3 now resolves to { buffer, mime } (not a raw Buffer).
+// NOTE: downloadMp3 resolves to { buffer, mime } (not a raw Buffer).
 // Any other plugin that imports it must use `.buffer`.
-module.exports = { searchSong, downloadMp3, toSeconds, YT_RE, MAX_MINUTES, fetchSafe, toBuffer, friendly, MAX_BYTES }
+module.exports = { searchSong, downloadMp3, downloadMp4, toSeconds, YT_RE, MAX_MINUTES, fetchSafe, toBuffer, friendly, MAX_BYTES }
