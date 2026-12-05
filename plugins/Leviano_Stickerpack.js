@@ -18,6 +18,14 @@ const { spawn } = require('child_process')
 const { getContentType, downloadContentFromMessage } = require('@whiskeysockets/baileys')
 const { cmd, commands } = require('../command')
 const sendStickerReaction = require('../lib/stickerreact')
+const { setStickerInfo } = require('./Leviano_Take')
+
+const STICKER_PACK = 'ɪɢ: ᴡʜᴏɪꜱꜱ.ɴɪᴄᴋ💋🤍🤌🏻'            // sticker pack name
+const STICKER_AUTHOR = '⌁𝗺𝗼𝗻𝗷𝗮𝗻⋆𝗻𝗶𝗰𝗸↲ ㅫ 🎀➥❮🍿☆ ₇₉͒₀₇₉⃕₉₇₅₃͒₇ ☆🍯❯'          // author
+
+const brand = (buf) => {
+    try { return setStickerInfo(buf, STICKER_PACK, STICKER_AUTHOR) } catch (e) { return buf }
+}
 
 let FFMPEG = 'ffmpeg'
 try { FFMPEG = require('ffmpeg-static') || 'ffmpeg' } catch (e) { }
@@ -72,7 +80,7 @@ function stickerList() {
     return list
 }
 
-const readSticker = (rel) => fs.readFileSync(path.join(PACK_DIR, rel))
+const readSticker = (rel) => brand(fs.readFileSync(path.join(PACK_DIR, rel)))
 
 // "3" or "s3" -> 3 (or null)
 const parseNumber = (t) => {
@@ -196,7 +204,7 @@ async function toSticker(input, isVideo) {
         if (isVideo) args.push('-t', '8', '-an')
         args.push('-c:v', 'libwebp', '-lossless', '0', '-q:v', '60', '-loop', '0', '-f', 'webp', outFile)
         await runFfmpeg(args)
-        return await fs.promises.readFile(outFile)
+        return brand(await fs.promises.readFile(outFile))
     } finally {
         fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {})
     }
