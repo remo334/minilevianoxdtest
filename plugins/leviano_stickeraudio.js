@@ -1,3 +1,4 @@
+// Monjan Nick 
 // .stickeraudio -> sticker that plays audio
 //   reply to a video                      -> uses the video's own sound
 //   reply to a sticker/image, then audio  -> (either order) joins the two
@@ -10,6 +11,10 @@ const {
     prepareWAMessageMedia, generateWAMessageContent, generateWAMessageFromContent
 } = require('@whiskeysockets/baileys')
 const { cmd } = require('../command')
+const { setStickerInfo } = require('./Leviano_Take')
+
+const STICKER_PACK = 'ɪɢ: ᴡʜᴏɪꜱꜱ.ɴɪᴄᴋ💋🤍🤌🏻'            // sticker pack name
+const STICKER_AUTHOR = '⌁𝗺𝗼𝗻𝗷𝗮𝗻⋆𝗻𝗶𝗰𝗸↲ ㅫ 🎀➥❮🍿☆ ₇₉͒₀₇₉⃕₉₇₅₃͒₇ ☆🍯❯'          // author
 
 let FFMPEG = 'ffmpeg'
 try { FFMPEG = require('ffmpeg-static') || 'ffmpeg' } catch (e) { }
@@ -83,6 +88,7 @@ function toSticker(buf, animated) {
 }
 
 async function sendAudioSticker(conn, jid, sticker, audio, quoted) {
+    try { sticker = setStickerInfo(sticker, STICKER_PACK, STICKER_AUTHOR) } catch (e) { }
     const upload = conn.waUploadToServer
     const { stickerMessage } = await generateWAMessageContent({ sticker }, { upload })
     const { audioMessage } = await prepareWAMessageMedia(
