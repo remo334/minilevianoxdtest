@@ -23,7 +23,7 @@ const MAX_MEDIA_BYTES = 60 * 1024 * 1024
 
 const WATERMARK_PATH = path.join(__dirname, '..', 'assets', 'watermark.png')
 const WATERMARK_SIDE = 'bottom-right'
-const WATERMARK_WIDTH_PCT = 0.30
+const WATERMARK_WIDTH_PCT = 0.20
 const WATERMARK_MARGIN_PCT = 0.04
 const WATERMARK_OPACITY = 0.95
 
