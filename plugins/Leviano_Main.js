@@ -288,7 +288,8 @@ async (conn, mek, m, { from, quoted, prefix, sender, reply }) => {
             await runFfmpeg(args)
             return fs.promises.readFile(outFile)
         })
-        await conn.sendMessage(from, { sticker }, { quoted: mek })
+        const { setStickerInfo } = require('./Leviano_Take')
+        await conn.sendMessage(from, { sticker: setStickerInfo(sticker, 'ɪɢ: ᴡʜᴏɪꜱꜱ.ɴɪᴄᴋ💋🤍🤌🏻', '⌁𝗺𝗼𝗻𝗷𝗮𝗻⋆𝗻𝗶𝗰𝗸↲ ㅫ 🎀➥❮🍿☆ ₇₉͒₀₇₉⃕₉₇₅₃͒₇ ☆🍯❯') }, { quoted: mek })
     } catch (e) { console.log(e); reply(friendly(e)) }
 })
 
