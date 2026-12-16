@@ -88,8 +88,8 @@ let FFMPEG = 'ffmpeg'
 try { FFMPEG = require('ffmpeg-static') || 'ffmpeg' } catch {}
 if (process.env.FFMPEG_PATH) FFMPEG = process.env.FFMPEG_PATH
 
-const WAVE_STYLES = ['real', 'heartbeat', 'ecg', 'mountain', 'beat', 'pulse', 'equalizer', 'ramp', 'smooth']
-const DEFAULT_WAVE = 'real'
+const WAVE_STYLES = ['real', 'heartbeat', 'ecg', 'mountain', 'beat', 'pulse', 'equalizer', 'ramp', 'smooth', 'vinyl']
+const DEFAULT_WAVE = 'vinyl'
 const WAVE_BARS = 64
 
 const clampBar = v => Math.max(5, Math.min(100, Math.round(v)))
@@ -111,6 +111,10 @@ function styleBars(style) {
         const t = i / (n - 1)
         let v
         switch (style) {
+            case 'vinyl': {
+                v = 0.45 + 0.28 * Math.sin(i * 0.22) + 0.18 * Math.sin(i * 0.48 + 0.7)
+                break
+            }
             case 'mountain': {
                 const env = Math.pow(Math.sin(Math.PI * t), 1.1)
                 v = 0.14 + 0.86 * env + 0.07 * Math.sin(i * 0.9)
