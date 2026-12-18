@@ -1,12 +1,6 @@
 //Leviano Xd
-// .url  -> upload a photo / video / other file and get a link back
-//
-//   reply to a photo    : .url          -> 🖼 IMG link
-//   reply to a video    : .url          -> 🎬 VIDEO link
-//   reply to audio, sticker, file : .url -> 📦 MORE link
-//   .url video | .url img | .url more   -> only accept that kind (anything else is refused)
-//   send a photo / video with the caption .url -> works without replying too
-//   .url (no reply)                     -> shows the video / img / more menu
+// .url  -> reply to any photo / video / audio / sticker / file with .url and get its link
+//          (a photo or video sent with the caption .url works too)
 //
 // This file loads after Leviano_Main.js, so its `url` replaces the old one.
 // Aliases: tourl, upload
@@ -28,17 +22,9 @@ const cooldown = (id) => {
     return 0
 }
 
-// ---- which kind of media is it -------------------------------------------------------
+// ---- find the media ------------------------------------------------------------------
 
-const KINDS = {
-    video: { label: '🎬 VIDEO', types: ['videoMessage'] },
-    img:   { label: '🖼 IMG',   types: ['imageMessage'] },
-    more:  { label: '📦 MORE',  types: ['audioMessage', 'stickerMessage', 'documentMessage'] }
-}
-const ALIASES = { video: 'video', vid: 'video', mp4: 'video', img: 'img', image: 'img', photo: 'img', pic: 'img', more: 'more', other: 'more', file: 'more', all: null }
-const kindOf = (type) => Object.keys(KINDS).find(k => KINDS[k].types.includes(type))
-
-const MEDIA_TYPES = [...KINDS.video.types, ...KINDS.img.types, ...KINDS.more.types]
+const MEDIA_TYPES = ['videoMessage', 'imageMessage', 'audioMessage', 'stickerMessage', 'documentMessage']
 function unwrap(msg) {
     for (let i = 0; i < 4 && msg; i++) {
         const inner = msg.viewOnceMessage?.message || msg.viewOnceMessageV2?.message ||
@@ -120,36 +106,20 @@ async function upload(buffer, filename, mimetype) {
 
 // ---- command ---------------------------------------------------------------------------
 
-const menu = (prefix) =>
-    `*🔗 URL MAKER*\n\n` +
-    `Reply to a file with *${prefix}url* and I will give you its link.\n\n` +
-    `*Supported*\n` +
-    `*1.* 🎬 video  → ${prefix}url video\n` +
-    `*2.* 🖼 img    → ${prefix}url img\n` +
-    `*3.* 📦 more   → ${prefix}url more  _(audio, sticker, documents)_\n\n` +
-    `_Only ${prefix}url  = any type, I detect it myself._`
+const usage = (prefix) => `Reply to a photo, video, audio, sticker or file with *${prefix}url* to get its link.`
 
 cmd({
     pattern: 'url',
     alias: ['tourl', 'upload'],
-    desc: 'Upload a replied video / img / more and get a link. Usage: reply with /url (or /url video | img | more)',
+    desc: 'Upload a replied photo, video, audio, sticker or file and get its link. Usage: reply with /url',
     category: 'convert',
     react: '🔗',
     filename: __filename
 },
-async (conn, mek, m, { from, q, quoted, prefix, sender, reply }) => {
+async (conn, mek, m, { from, quoted, prefix, sender, reply }) => {
     try {
-        const word = String(q || '').trim().toLowerCase().split(/\s+/)[0]
-        if (word && !(word in ALIASES)) return reply(menu(prefix))
-        const wanted = word ? ALIASES[word] : null          // null = any kind
-
         const sel = selectMedia(mek, quoted)
-        if (!sel) return reply(menu(prefix))
-
-        const kind = kindOf(sel.type)
-        if (wanted && wanted !== kind) {
-            return reply(`That is a ${KINDS[kind].label}, not ${KINDS[wanted].label}. Use *${prefix}url ${kind}* or just *${prefix}url*.`)
-        }
+        if (!sel) return reply(usage(prefix))
 
         const wait = cooldown(sender)
         if (wait) return reply(`Please wait ${wait}s before the next upload.`)
@@ -164,7 +134,7 @@ async (conn, mek, m, { from, q, quoted, prefix, sender, reply }) => {
 
         const { link, host } = await upload(buffer, filename, mimetype)
         const size = buffer.length > 1048576 ? (buffer.length / 1048576).toFixed(1) + ' MB' : (buffer.length / 1024).toFixed(1) + ' KB'
-        await reply(`*🔗 Link ready*  ${KINDS[kind].label}\n\n${link}\n\n_Host: ${host.name} | kept: ${host.keeps} | size: ${size}_`)
+        await reply(`*🔗 Link ready*\n\n${link}\n\n_Host: ${host.name} | kept: ${host.keeps} | size: ${size}_`)
         conn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {})
     } catch (e) {
         console.log('[URL]', e)
