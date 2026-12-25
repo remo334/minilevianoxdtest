@@ -80,7 +80,7 @@ async (conn, mek, m, { q, prefix, isOwner, sessionId, reply }) => {
 cmd({ on: 'body', dontAddCommandList: true, filename: __filename },
 async (conn, mek, m, ctx) => {
     try {
-        const { body, isCmd, isOwner, sessionId, getSettings } = ctx
+        const { body, isCmd, isOwner, isSudo, sessionId, getSettings } = ctx
         if (isCmd) return
         // typed messages only, so media captions sent by the bot never trigger it
         if (!['conversation', 'extendedTextMessage'].includes(m.type)) return
@@ -92,7 +92,7 @@ async (conn, mek, m, ctx) => {
         const found = detect(body, !!mek.key.fromMe)
         if (!found) return
         if (!(await isEnabled(sessionId))) return
-        if (!isOwner && (await getSettings()).mode === 'private') return
+        if (!isOwner && !isSudo && (await getSettings()).mode === 'private') return
 
         const id = `${sessionId}:${mek.key.id}`
         if (seen.has(id)) return
