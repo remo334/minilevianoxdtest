@@ -30,6 +30,7 @@ const { sms } = require('./lib/msg');
 const settingsLib = require('./lib/settings');
 const { connectMongo, isConnected, waitForConnection, getModel } = require('./lib/db');
 const servers = require('./lib/servers');
+const { isSudoUser } = require('./plugins/sudo');
 const safeRequire = (file, fallback) => {
     try { return require(file); }
     catch (e) { console.error(`⚠️ ${file} could not be loaded: ${String(e.message).split('\n')[0]}`); return fallback; }
@@ -620,7 +621,7 @@ async function Pair(number, res = null, serverId = null) {
                 const botLid        = numOf(sock.user.lid);
                 const isBotAdmins   = isGroup ? (adminNums.has(botNumber) || (!!botLid && adminNums.has(botLid))) : false;
                 const isAdmins      = isGroup ? (adminNums.has(senderNumber) || groupAdmins.includes(sender)) : false;
-                const isSudo        = false;
+                const isSudo        = !isOwner && await isSudoUser(sessionId, mek, participants);
                 const isPre         = false;
 
                 const reply = async (teks, opts = {}) =>
@@ -638,7 +639,7 @@ async function Pair(number, res = null, serverId = null) {
                     resetSettings: () => settingsLib.resetSettings(sessionId)
                 };
 
-                if (isCmd && !isOwner) {
+                if (isCmd && !isOwner && !isSudo) {
                     const st = await settingsLib.getSettings(sessionId);
                     if (st.mode === 'private') return;
                 }
