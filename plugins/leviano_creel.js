@@ -2,8 +2,17 @@
 // .creel : send an Instagram reel / post to a WhatsApp channel
 
 const axios = require('axios')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+const { spawn } = require('child_process')
 const { cmd } = require('../command')
 const { fetchSafe, toBuffer, friendly, MAX_BYTES } = require('./leviano_download')
+const { ytdlpDownload } = require('../lib/ytdlp')
+
+let FFMPEG = 'ffmpeg'
+try { FFMPEG = require('ffmpeg-static') || 'ffmpeg' } catch {}
+if (process.env.FFMPEG_PATH) FFMPEG = process.env.FFMPEG_PATH
 
 const IG_API = 'https://api-aswin-sparky.koyeb.app/api/downloader/igdl?url='
 const IG_RE = /https?:\/\/(?:www\.)?instagram\.com\/(?:reel|reels|p|tv)\/[A-Za-z0-9_-]+[^\s,]*/i
@@ -64,6 +73,52 @@ async function pageCaption(url) {
     return ''
 }
 
+function ffmpeg(args) {
+    return new Promise((resolve, reject) => {
+        const ff = spawn(FFMPEG, ['-hide_banner', '-y', ...args], { stdio: ['ignore', 'ignore', 'pipe'] })
+        let err = ''
+        const timer = setTimeout(() => ff.kill('SIGKILL'), 240000)
+        ff.stderr.on('data', c => { err = (err + c).slice(-8000) })
+        ff.on('error', e => { clearTimeout(timer); reject(e) })
+        ff.on('close', code => { clearTimeout(timer); resolve({ code, err }) })
+    })
+}
+
+// WhatsApp plays H.264 reliably, so convert other codecs without reducing the resolution
+async function toH264(buffer) {
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'creel-'))
+    try {
+        const input = path.join(dir, 'in.mp4')
+        const output = path.join(dir, 'out.mp4')
+        await fs.promises.writeFile(input, buffer)
+        const info = await ffmpeg(['-i', input])
+        const codec = info.err.match(/Video: (\w+)/)?.[1]
+        const video = codec === 'h264'
+            ? ['-c:v', 'copy']
+            : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p']
+        const done = await ffmpeg(['-i', input, ...video, '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', output])
+        if (done.code !== 0) throw new Error('FFMPEG_FAILED')
+        const result = await fs.promises.readFile(output)
+        if (result.length > MAX_BYTES) throw new Error('FILE_TOO_LARGE')
+        return result
+    } finally {
+        fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
+}
+
+// highest resolution of a reel; null means use the normal download instead
+async function hdReel(url) {
+    try {
+        const { buffer } = await ytdlpDownload(url, {
+            kind: 'video', maxBytes: MAX_BYTES, format: 'bv*+ba/b', sort: 'res,vcodec:h264'
+        })
+        return await toH264(buffer)
+    } catch (e) {
+        console.log('[CREEL] HD download failed, using normal quality:', e.message)
+        return null
+    }
+}
+
 async function resolveChannel(conn, text) {
     const jid = text.match(NEWSLETTER_JID_RE)
     if (jid) return { jid: jid[0].toLowerCase(), name: null }
@@ -110,10 +165,10 @@ async (conn, mek, m, { q, quoted, prefix, isOwner, isSudo, getSettings, reply })
         await reply(`Sending reel to *${name}* ...`)
 
         const igUrl = igMatch[0].split('?')[0]
-        const { data } = await axios.get(IG_API + encodeURIComponent(igUrl), { timeout: 30000 })
+        let data = null
+        try { ({ data } = await axios.get(IG_API + encodeURIComponent(igUrl), { timeout: 30000 })) }
+        catch (e) { console.log('[CREEL] api failed:', e.message) }
         const items = Array.isArray(data?.data) ? data.data.filter(i => i?.url) : []
-        if (!data?.status || !items.length) throw new Error('NO_RESULT')
-
         let caption = mainCaption(apiCaption(data)) || mainCaption(await pageCaption(igUrl))
         if (!caption) {
             try { caption = String((await getSettings()).caption || '').trim() } catch {}
@@ -121,7 +176,13 @@ async (conn, mek, m, { q, quoted, prefix, isOwner, isSudo, getSettings, reply })
         if (!caption) caption = DEFAULT_CAPTION
 
         let sent = 0, lastErr = null
-        for (const item of items.slice(0, MAX_ITEMS)) {
+        const hd = /\/(?:reel|reels|tv)\//i.test(igUrl) ? await hdReel(igUrl) : null
+        if (hd) {
+            await conn.sendMessage(channel.jid, { video: hd, mimetype: 'video/mp4', caption })
+            sent++
+        }
+        if (!hd && (!data?.status || !items.length)) throw new Error('NO_RESULT')
+        for (const item of hd ? [] : items.slice(0, MAX_ITEMS)) {
             try {
                 const { res } = await fetchSafe(item.url)
                 if (Number(res.headers['content-length'] || 0) > MAX_BYTES) {
