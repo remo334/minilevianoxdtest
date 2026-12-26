@@ -5,10 +5,9 @@ const axios = require('axios')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
-const { spawn } = require('child_process')
+const { spawn, spawnSync } = require('child_process')
 const { cmd } = require('../command')
 const { fetchSafe, toBuffer, friendly, MAX_BYTES } = require('./leviano_download')
-const { ytdlpDownload } = require('../lib/ytdlp')
 
 let FFMPEG = 'ffmpeg'
 try { FFMPEG = require('ffmpeg-static') || 'ffmpeg' } catch {}
@@ -106,16 +105,56 @@ async function toH264(buffer) {
     }
 }
 
+// uses the yt-dlp that the bot already has, and downloads it once if there is none
+async function ytdlpBin() {
+    if (process.env.YTDLP_PATH) return process.env.YTDLP_PATH
+    const name = process.platform === 'win32' ? 'yt-dlp.exe'
+        : process.platform === 'darwin' ? 'yt-dlp_macos'
+        : process.arch === 'arm64' ? 'yt-dlp_linux_aarch64' : 'yt-dlp_linux'
+    const local = path.join(__dirname, '..', 'bin', name)
+    if (fs.existsSync(local)) return local
+    if (spawnSync('yt-dlp', ['--version'], { timeout: 10000 }).status === 0) return 'yt-dlp'
+
+    const res = await axios.get(`https://github.com/yt-dlp/yt-dlp/releases/latest/download/${name}`,
+        { responseType: 'arraybuffer', timeout: 180000 })
+    await fs.promises.mkdir(path.dirname(local), { recursive: true })
+    await fs.promises.writeFile(local + '.creel', res.data, { mode: 0o755 })
+    await fs.promises.rename(local + '.creel', local)
+    return local
+}
+
+function runYtdlp(bin, args) {
+    return new Promise((resolve, reject) => {
+        const p = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] })
+        let err = ''
+        const timer = setTimeout(() => p.kill('SIGKILL'), 240000)
+        p.stderr.on('data', c => { err = (err + c).slice(-1200) })
+        p.on('error', e => { clearTimeout(timer); reject(e) })
+        p.on('close', code => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error(err.trim() || 'YTDLP_FAILED')) })
+    })
+}
+
 // highest resolution of a reel; null means use the normal download instead
 async function hdReel(url) {
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'creel-dl-'))
     try {
-        const { buffer } = await ytdlpDownload(url, {
-            kind: 'video', maxBytes: MAX_BYTES, format: 'bv*+ba/b', sort: 'res,vcodec:h264'
-        })
-        return await toH264(buffer)
+        const file = path.join(dir, 'out.mp4')
+        const args = [
+            '--no-playlist', '--no-warnings', '--no-progress', '--socket-timeout', '20',
+            '--max-filesize', String(MAX_BYTES),
+            '-S', 'res,vcodec:h264', '-f', 'bv*+ba/b', '--merge-output-format', 'mp4',
+            '-o', file
+        ]
+        if (FFMPEG !== 'ffmpeg') args.push('--ffmpeg-location', FFMPEG)
+        if (process.env.YTDLP_COOKIES) args.push('--cookies', process.env.YTDLP_COOKIES)
+        if (process.env.YTDLP_PROXY) args.push('--proxy', process.env.YTDLP_PROXY)
+        await runYtdlp(await ytdlpBin(), [...args, url])
+        return await toH264(await fs.promises.readFile(file))
     } catch (e) {
         console.log('[CREEL] HD download failed, using normal quality:', e.message)
         return null
+    } finally {
+        fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {})
     }
 }
 
