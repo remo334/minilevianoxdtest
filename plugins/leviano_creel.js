@@ -12,6 +12,58 @@ const NEWSLETTER_JID_RE = /\d+@newsletter/i
 const DEFAULT_CAPTION = '『 ʟ ᴇ ᴠ ɪ ᴀ ɴ ᴏ 』'
 const MAX_ITEMS = 10
 
+const PAGE_UA = 'facebookexternalhit/1.1'
+
+function decodeHtml(s) {
+    const named = { amp: '&', quot: '"', lt: '<', gt: '>', apos: "'", nbsp: ' ' }
+    return String(s).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (all, e) => {
+        if (e[0] !== '#') return named[e.toLowerCase()] ?? all
+        const code = /^#x/i.test(e) ? parseInt(e.slice(2), 16) : Number(e.slice(1))
+        return code <= 0x10ffff ? String.fromCodePoint(code) : all
+    })
+}
+
+// first real line of the caption, without hashtags, mentions, links or "follow me" lines
+function mainCaption(text) {
+    for (const raw of String(text || '').split(/\r?\n/)) {
+        const line = raw
+            .replace(/https?:\/\/\S+/g, '')
+            .replace(/(^|\s)(?:[#@][\p{L}\p{M}\p{N}_.]+)+/gu, '$1')
+            .replace(/\s+/g, ' ')
+            .trim()
+        if (!/[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(line)) continue
+        if (/^(follow|like (and|&)|share (this|with)|subscribe|credits?\b)/i.test(line)) continue
+        const chars = Array.from(line)
+        return chars.length > 200 ? chars.slice(0, 200).join('').trim() + '…' : line
+    }
+    return ''
+}
+
+function apiCaption(data) {
+    for (const o of [data, data?.data?.[0]]) {
+        for (const k of ['caption', 'title', 'description']) {
+            if (typeof o?.[k] === 'string' && o[k].trim()) return o[k]
+        }
+    }
+    return ''
+}
+
+// Instagram puts the caption in quotes inside the page's preview tags
+async function pageCaption(url) {
+    try {
+        const { data } = await axios.get(url, { timeout: 15000, headers: { 'User-Agent': PAGE_UA } })
+        for (const tag of String(data).match(/<meta\s[^>]*>/gi) || []) {
+            if (!/property="og:(title|description)"/i.test(tag)) continue
+            const content = tag.match(/content="([^"]*)"/i)
+            const quotedPart = content && decodeHtml(content[1]).match(/:\s*["“]([\s\S]*)["”]\.?\s*$/)
+            if (quotedPart) return quotedPart[1]
+        }
+    } catch (e) {
+        console.log('[CREEL] caption fetch failed:', e.message)
+    }
+    return ''
+}
+
 async function resolveChannel(conn, text) {
     const jid = text.match(NEWSLETTER_JID_RE)
     if (jid) return { jid: jid[0].toLowerCase(), name: null }
@@ -62,8 +114,11 @@ async (conn, mek, m, { q, quoted, prefix, isOwner, isSudo, getSettings, reply })
         const items = Array.isArray(data?.data) ? data.data.filter(i => i?.url) : []
         if (!data?.status || !items.length) throw new Error('NO_RESULT')
 
-        let caption = DEFAULT_CAPTION
-        try { caption = String((await getSettings()).caption || '').trim() || DEFAULT_CAPTION } catch {}
+        let caption = mainCaption(apiCaption(data)) || mainCaption(await pageCaption(igUrl))
+        if (!caption) {
+            try { caption = String((await getSettings()).caption || '').trim() } catch {}
+        }
+        if (!caption) caption = DEFAULT_CAPTION
 
         let sent = 0, lastErr = null
         for (const item of items.slice(0, MAX_ITEMS)) {
