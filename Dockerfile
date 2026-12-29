@@ -1,8 +1,10 @@
 FROM node:20-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ffmpeg fonts-dejavu-core ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
+      ffmpeg fonts-dejavu-core ca-certificates curl git \
+    && rm -rf /var/lib/apt/lists/* \
+    && git config --global url."https://github.com/".insteadOf ssh://git@github.com/ \
+    && git config --global --add url."https://github.com/".insteadOf git@github.com:
 
 RUN mkdir -p /app/bin \
     && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux \
